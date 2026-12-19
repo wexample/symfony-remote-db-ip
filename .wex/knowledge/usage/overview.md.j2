@@ -8,6 +8,9 @@
 wexample_symfony_remote_db_ip:
   database: '%kernel.project_dir%/var/db-ip/dbip-country-lite.mmdb'
   auto_update: true
+  options: { timeout: 60 }    # php-api ClientOptions, in seconds; `retries` for a download tried again
 ```
+
+DB-IP is a remote of the app, `db_ip`: `remote:status` reads which month is published and when it was made. A download that fails, or an answer that is not the archive, raises php-remote's `RemoteException` and leaves the file in place; the automatic update reports it instead (`call_failed`) — logged, and an incident where the app follows them —, and tries again the next day.
 
 Without the file, nothing is located and nothing fails. A page showing the countries it gives credits « IP Geolocation by DB-IP » with a link to db-ip.com, as the licence asks.

@@ -4,6 +4,7 @@ namespace Wexample\SymfonyRemoteDbIp\DependencyInjection;
 
 use Symfony\Component\Config\Definition\Builder\TreeBuilder;
 use Symfony\Component\Config\Definition\ConfigurationInterface;
+use Wexample\SymfonyRemote\Helper\ClientOptionsConfigHelper;
 
 class Configuration implements ConfigurationInterface
 {
@@ -25,7 +26,8 @@ class Configuration implements ConfigurationInterface
                     ->info('The monthly file, %s the month as YYYY-MM. DB-IP publishes it under CC BY 4.0: a page showing its countries credits "IP Geolocation by DB-IP".')
                     ->defaultValue('https://download.db-ip.com/free/dbip-country-lite-%s.mmdb.gz')
                 ->end()
-            ->end();
+            ->end()
+            ->append(ClientOptionsConfigHelper::createNode(timeout: 60));
 
         return $treeBuilder;
     }

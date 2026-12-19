@@ -3,19 +3,18 @@
 namespace Wexample\SymfonyRemoteDbIp\EventSubscriber;
 
 use Psr\Cache\CacheItemPoolInterface;
-use Psr\Log\LoggerInterface;
-use RuntimeException;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpKernel\Event\TerminateEvent;
 use Symfony\Component\HttpKernel\KernelEvents;
-use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientException;
+use Wexample\PhpRemote\Class\RemoteGuard;
 use Wexample\SymfonyRemoteDbIp\Service\DbIpDatabaseUpdater;
 
 /**
  * Keeps the database of the month without a scheduler: once a day, after a
  * response has left, the file is downloaded again when missing or a month
  * old. The day is marked before downloading, so two workers do not both
- * fetch it; a failure waits for the next day, logged.
+ * fetch it; a failure waits for the next day, reported as the remote's
+ * (`call_failed`): logged, and an incident where the app follows them.
  */
 class DbIpAutoUpdateSubscriber implements EventSubscriberInterface
 {
@@ -24,7 +23,7 @@ class DbIpAutoUpdateSubscriber implements EventSubscriberInterface
     public function __construct(
         private readonly DbIpDatabaseUpdater $updater,
         private readonly CacheItemPoolInterface $cache,
-        private readonly LoggerInterface $logger,
+        private readonly RemoteGuard $guard,
         private readonly bool $autoUpdate,
     ) {
     }
@@ -52,10 +51,6 @@ class DbIpAutoUpdateSubscriber implements EventSubscriberInterface
             return;
         }
 
-        try {
-            $this->updater->update();
-        } catch (RuntimeException|HttpClientException $exception) {
-            $this->logger->warning('The DB-IP database could not be updated: {message}', ['message' => $exception->getMessage()]);
-        }
+        $this->guard->attempt($this->updater, $this->updater->update(...));
     }
 }

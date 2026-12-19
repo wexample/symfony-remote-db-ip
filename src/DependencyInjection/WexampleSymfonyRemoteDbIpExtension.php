@@ -5,7 +5,9 @@ namespace Wexample\SymfonyRemoteDbIp\DependencyInjection;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Wexample\SymfonyGeo\Interface\IpLocatorInterface;
 use Wexample\SymfonyHelpers\DependencyInjection\AbstractWexampleSymfonyExtension;
+use Wexample\SymfonyRemote\Helper\ClientOptionsConfigHelper;
 use Wexample\SymfonyRemoteDbIp\Service\DbIpCountryLocator;
+use Wexample\SymfonyRemoteDbIp\Service\DbIpDatabaseUpdater;
 
 class WexampleSymfonyRemoteDbIpExtension extends AbstractWexampleSymfonyExtension
 {
@@ -22,6 +24,9 @@ class WexampleSymfonyRemoteDbIpExtension extends AbstractWexampleSymfonyExtensio
             __DIR__,
             $container
         );
+
+        $container->getDefinition(DbIpDatabaseUpdater::class)
+            ->setArgument('$options', ClientOptionsConfigHelper::createDefinition($config['options']));
 
         $container->setAlias(IpLocatorInterface::class, DbIpCountryLocator::class);
     }

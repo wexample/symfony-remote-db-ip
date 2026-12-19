@@ -7,13 +7,33 @@ namespace Wexample\SymfonyRemoteDbIp\Tests\Unit;
 use DateTimeImmutable;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\EventDispatcher\EventDispatcherInterface;
+use ReflectionProperty;
 use RuntimeException;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
+use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Event\TerminateEvent;
+use Symfony\Component\HttpKernel\HttpKernelInterface;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Wexample\PhpApi\Common\ClientOptions;
+use Wexample\PhpRemote\Class\RemoteGuard;
+use Wexample\PhpRemote\Class\RemoteReporter;
+use Wexample\PhpRemote\Enum\RemoteSignalKind;
+use Wexample\PhpRemote\Enum\RemoteState;
+use Wexample\PhpRemote\Exception\RemoteException;
+use Wexample\SymfonyRemote\Tests\Traits\TestCase\RemoteTestCaseTrait;
+use Wexample\SymfonyRemoteDbIp\DependencyInjection\WexampleSymfonyRemoteDbIpExtension;
+use Wexample\SymfonyRemoteDbIp\EventSubscriber\DbIpAutoUpdateSubscriber;
 use Wexample\SymfonyRemoteDbIp\Service\DbIpDatabaseUpdater;
 
 final class DbIpDatabaseUpdaterTest extends TestCase
 {
+    use RemoteTestCaseTrait;
+
     private const string URL = 'https://db-ip.test/dbip-country-lite-%s.mmdb.gz';
 
     private string $directory;
@@ -55,6 +75,95 @@ final class DbIpDatabaseUpdaterTest extends TestCase
         });
 
         return new DbIpDatabaseUpdater($http, $this->database, self::URL);
+    }
+
+    public function testItFollowsTheNormOfTheRemotes(): void
+    {
+        $build = fn (HttpClientInterface $http): DbIpDatabaseUpdater => new DbIpDatabaseUpdater($http, $this->database, self::URL, new ClientOptions(retries: 3, retryDelay: 30));
+
+        $this->assertRemoteIsNamed($build(new MockHttpClient([])));
+        $this->assertRemoteChecksOnce($build);
+    }
+
+    public function testTheStatusSaysWhichMonthIsPublished(): void
+    {
+        $previous = (new DateTimeImmutable('first day of this month'))->modify('-1 month')->format('Y-m');
+
+        $status = $this->updater([
+            new MockResponse('', ['http_code' => 404]),
+            new MockResponse('', ['response_headers' => ['Last-Modified' => 'Tue, 01 Dec 2026 04:00:00 GMT']]),
+        ], $urls)->checkStatus();
+
+        $this->assertSame(RemoteState::Up, $status->state);
+        $this->assertSame($previous.' published, made Tue, 01 Dec 2026 04:00:00 GMT.', $status->message);
+        $this->assertSame(RemoteState::Down, $this->updater([new MockResponse('', ['http_code' => 404]), new MockResponse('', ['http_code' => 404])])->checkStatus()->state);
+    }
+
+    public function testAnUnreachableServerIsAFailureOfTheRemoteNotAMonthToSkip(): void
+    {
+        try {
+            $this->updater([new MockResponse('', ['http_code' => 503]), $this->gzip('previous')], $urls)->update();
+            $this->fail('A failing server was read as a month not out yet.');
+        } catch (RemoteException $exception) {
+            $this->assertSame(DbIpDatabaseUpdater::KEY, $exception->remoteKey);
+        }
+
+        $this->assertCount(1, $urls);
+        $this->assertFileDoesNotExist($this->database);
+    }
+
+    public function testAFailedAutoUpdateIsReportedNotRaised(): void
+    {
+        $dispatcher = new class () implements EventDispatcherInterface {
+            /** @var list<object> */
+            public array $events = [];
+
+            public function dispatch(object $event): object
+            {
+                $this->events[] = $event;
+
+                return $event;
+            }
+        };
+        $subscriber = new DbIpAutoUpdateSubscriber(
+            $this->updater([new MockResponse('', ['http_code' => 503])]),
+            new ArrayAdapter(),
+            new RemoteGuard(new RemoteReporter($dispatcher)),
+            true
+        );
+        $event = new TerminateEvent($this->createStub(HttpKernelInterface::class), new Request(), new Response());
+
+        $subscriber->onTerminate($event);
+        // The day is marked: nothing is asked again before tomorrow.
+        $subscriber->onTerminate($event);
+
+        $this->assertCount(1, $dispatcher->events);
+        $this->assertSame(RemoteSignalKind::Failure, $dispatcher->events[0]->kind);
+        $this->assertSame(DbIpDatabaseUpdater::KEY, $dispatcher->events[0]->remoteKey);
+    }
+
+    public function testTheExtensionBuildsItFromTheBundlesConfiguration(): void
+    {
+        $updater = $this->buildRemoteService(new WexampleSymfonyRemoteDbIpExtension(), DbIpDatabaseUpdater::class, ['database' => '/var/db-ip/country.mmdb', 'options' => ['retries' => 2]]);
+
+        $this->assertEquals(new ClientOptions(timeout: 60, retries: 2), (new ReflectionProperty($updater, 'options'))->getValue($updater));
+        $this->assertSame('/var/db-ip/country.mmdb', (new ReflectionProperty($updater, 'database'))->getValue($updater));
+    }
+
+    public function testTheExtensionHandsTheAutoUpdateItsGuard(): void
+    {
+        $subscriber = $this->buildRemoteService(
+            new WexampleSymfonyRemoteDbIpExtension(),
+            DbIpAutoUpdateSubscriber::class,
+            prepare: static function (ContainerBuilder $container): void {
+                // What the app holds: its cache, and symfony-remote's guard.
+                $container->register('cache.app', ArrayAdapter::class);
+                $container->register(RemoteGuard::class, RemoteGuard::class);
+            }
+        );
+
+        $this->assertInstanceOf(RemoteGuard::class, (new ReflectionProperty($subscriber, 'guard'))->getValue($subscriber));
+        $this->assertTrue((new ReflectionProperty($subscriber, 'autoUpdate'))->getValue($subscriber));
     }
 
     /**

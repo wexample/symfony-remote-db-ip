@@ -4,24 +4,50 @@ namespace Wexample\SymfonyRemoteDbIp\Service;
 
 use DateTimeImmutable;
 use RuntimeException;
+use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
+use Wexample\PhpApi\Common\ClientOptions;
+use Wexample\PhpRemote\Class\RemoteStatus;
+use Wexample\PhpRemote\Exception\RemoteException;
+use Wexample\SymfonyRemote\Class\AbstractHttpRemote;
 
 /**
- * Downloads the month's database, or the previous month's while the new one
- * is not out yet, and puts it in place at once: a locator reading the old
- * file never reads half of the new one.
+ * DB-IP's monthly database, the one remote of this package: downloads the
+ * month's file, or the previous month's while the new one is not out yet, and
+ * puts it in place at once — a locator reading the old file never reads half
+ * of the new one.
+ *
+ * A download that fails, or an answer that is not the archive, raises a
+ * RemoteException; the file already on disk stays as it was.
  */
-class DbIpDatabaseUpdater
+class DbIpDatabaseUpdater extends AbstractHttpRemote
 {
+    public const string KEY = 'db_ip';
+
     /** A month and a few days: the file is published monthly. */
     public const int MAX_AGE_DAYS = 32;
 
+    /** The first bytes of a gzip file. */
+    private const string GZIP_HEAD = "\x1f\x8b";
+
     public function __construct(
-        private readonly HttpClientInterface $httpClient,
+        HttpClientInterface $httpClient,
         private readonly string $database,
         private readonly string $downloadUrl,
+        ClientOptions $options = new ClientOptions(timeout: 60),
     ) {
+        parent::__construct($httpClient, $options);
+    }
+
+    public function getKey(): string
+    {
+        return self::KEY;
+    }
+
+    public function getLabel(): string
+    {
+        return 'DB-IP, IP to Country Lite';
     }
 
     public function isStale(): bool
@@ -34,44 +60,67 @@ class DbIpDatabaseUpdater
 
     /**
      * @return string the month of the file put in place, YYYY-MM
-     * @throws RuntimeException when neither month can be downloaded, or the file cannot be written
+     *
+     * @throws RemoteException  when neither month is published, the download fails, or it is not the archive
+     * @throws RuntimeException when the file cannot be written
      */
     public function update(): string
     {
-        $now = new DateTimeImmutable('first day of this month');
-
-        foreach ([$now, $now->modify('-1 month')] as $month) {
-            $response = $this->httpClient->request('GET', sprintf($this->downloadUrl, $month->format('Y-m')));
-
-            if (200 !== $response->getStatusCode()) {
-                continue;
+        foreach ($this->getMonths() as $month) {
+            if ($this->fetch($month)) {
+                return $month->format('Y-m');
             }
-
-            $directory = dirname($this->database);
-
-            if (! is_dir($directory) && ! mkdir($directory, 0775, true) && ! is_dir($directory)) {
-                throw new RuntimeException(sprintf('The directory "%s" cannot be created.', $directory));
-            }
-
-            $temporary = $this->database.'.part';
-
-            try {
-                $this->download($response, $temporary);
-
-                if (! rename($temporary, $this->database)) {
-                    throw new RuntimeException(sprintf('The database "%s" cannot be put in place.', $this->database));
-                }
-            } finally {
-                // What a failure left half-written; once renamed, nothing.
-                if (is_file($temporary)) {
-                    unlink($temporary);
-                }
-            }
-
-            return $month->format('Y-m');
         }
 
-        throw new RuntimeException('No DB-IP database could be downloaded for this month or the previous one.');
+        throw new RemoteException(self::KEY, 'No DB-IP database is published for this month or the previous one.');
+    }
+
+    protected function probe(): RemoteStatus
+    {
+        foreach ($this->getMonths() as $month) {
+            $made = $this->request('HEAD', $this->getUrl($month), [], static fn (ResponseInterface $response): ?string => 404 === $response->getStatusCode()
+                ? null
+                : $response->getHeaders()['last-modified'][0] ?? 'at an unknown date');
+
+            if (null !== $made) {
+                return RemoteStatus::up(sprintf('%s published, made %s.', $month->format('Y-m'), $made));
+            }
+        }
+
+        return RemoteStatus::down('Neither this month\'s database nor the previous one is published.');
+    }
+
+    /**
+     * @return bool false while the month's file is not out (404): the previous month's is taken meanwhile
+     */
+    private function fetch(DateTimeImmutable $month): bool
+    {
+        $filesystem = new Filesystem();
+        $temporary = $this->database.'.part';
+        $filesystem->mkdir(dirname($this->database));
+
+        try {
+            $published = $this->request('GET', $this->getUrl($month), [], function (ResponseInterface $response) use ($temporary): bool {
+                if (404 === $response->getStatusCode()) {
+                    return false;
+                }
+
+                // Any other answer than the file raises here, before a byte is written.
+                $response->getHeaders();
+                $this->inflate($response, $temporary);
+
+                return true;
+            });
+
+            if ($published) {
+                $filesystem->rename($temporary, $this->database, true);
+            }
+
+            return $published;
+        } finally {
+            // What a failure left half-written; once renamed, nothing.
+            $filesystem->remove($temporary);
+        }
     }
 
     /**
@@ -79,7 +128,7 @@ class DbIpDatabaseUpdater
      * some 20 MB and the database three times that, neither of which a
      * request's memory has to hold.
      */
-    private function download(
+    private function inflate(
         ResponseInterface $response,
         string $target
     ): void {
@@ -103,8 +152,8 @@ class DbIpDatabaseUpdater
                 if (strlen($head) < 2) {
                     $head .= substr($data, 0, 2 - strlen($head));
 
-                    if (strlen($head) >= 2 && "\x1f\x8b" !== $head) {
-                        throw new RuntimeException('The DB-IP download is not a gzip file.');
+                    if (strlen($head) >= 2 && self::GZIP_HEAD !== $head) {
+                        throw new RemoteException(self::KEY, 'The DB-IP download is not a gzip file.');
                     }
                 }
 
@@ -114,8 +163,12 @@ class DbIpDatabaseUpdater
 
                 $inflated = inflate_add($inflate, $data, ZLIB_SYNC_FLUSH);
 
-                if (false === $inflated || false === fwrite($handle, $inflated)) {
-                    throw new RuntimeException('The DB-IP download cannot be inflated into place.');
+                if (false === $inflated) {
+                    throw new RemoteException(self::KEY, 'The DB-IP download does not inflate.');
+                }
+
+                if (false === fwrite($handle, $inflated)) {
+                    throw new RuntimeException(sprintf('The file "%s" cannot be written.', $target));
                 }
 
                 $written += strlen($inflated);
@@ -123,10 +176,25 @@ class DbIpDatabaseUpdater
 
             // Short of its end, the archive was cut on the way.
             if (ZLIB_STREAM_END !== inflate_get_status($inflate) || 0 === $written) {
-                throw new RuntimeException('The DB-IP download is not a whole gzip file.');
+                throw new RemoteException(self::KEY, 'The DB-IP download is not a whole gzip file.');
             }
         } finally {
             fclose($handle);
         }
+    }
+
+    /**
+     * @return list<DateTimeImmutable> this month, then the previous one
+     */
+    private function getMonths(): array
+    {
+        $now = new DateTimeImmutable('first day of this month');
+
+        return [$now, $now->modify('-1 month')];
+    }
+
+    private function getUrl(DateTimeImmutable $month): string
+    {
+        return sprintf($this->downloadUrl, $month->format('Y-m'));
     }
 }
