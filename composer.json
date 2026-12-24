@@ -1,7 +1,7 @@
 {
   "name": "wexample/symfony-remote-db-ip",
   "description": "The country of an IP address, from DB-IP's free IP to Country Lite database, downloaded and read on the machine",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "type": "library",
   "license": "MIT",
   "autoload": {
@@ -31,7 +31,7 @@
     "wexample/php-api": ">=6.0.0",
     "wexample/php-remote": ">=5.0.0",
     "wexample/symfony-geo": ">=10.0.0",
-    "wexample/symfony-helpers": ">=20.0.0",
+    "wexample/symfony-helpers": ">=20.1.0",
     "wexample/symfony-remote": ">=3.0.0"
   },
   "require-dev": {
