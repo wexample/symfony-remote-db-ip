@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Wexample\SymfonyRemoteDbIp\Tests\Unit;
 
+use Closure;
 use DateTimeImmutable;
+use Generator;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\EventDispatcher\EventDispatcherInterface;
@@ -12,13 +14,18 @@ use ReflectionProperty;
 use RuntimeException;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\Filesystem\Filesystem;
+use Symfony\Component\HttpClient\DecoratorTrait;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
+use Symfony\Component\HttpClient\Response\ResponseStream;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Event\TerminateEvent;
 use Symfony\Component\HttpKernel\HttpKernelInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Symfony\Contracts\HttpClient\ResponseInterface;
+use Symfony\Contracts\HttpClient\ResponseStreamInterface;
 use Wexample\PhpApi\Common\ClientOptions;
 use Wexample\PhpRemote\Class\RemoteGuard;
 use Wexample\PhpRemote\Class\RemoteReporter;
@@ -48,17 +55,7 @@ final class DbIpDatabaseUpdaterTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach ([$this->database, $this->database.'.part'] as $file) {
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
-
-        foreach ([$this->directory.'/sub', $this->directory] as $directory) {
-            if (is_dir($directory)) {
-                rmdir($directory);
-            }
-        }
+        (new Filesystem())->remove($this->directory);
     }
 
     /**
@@ -142,6 +139,41 @@ final class DbIpDatabaseUpdaterTest extends TestCase
         $this->assertSame(DbIpDatabaseUpdater::KEY, $dispatcher->events[0]->remoteKey);
     }
 
+    public function testAMachineWithoutTheFileFetchesItThoughAnotherSharingItsCacheAlreadyDid(): void
+    {
+        $cache = new ArrayAdapter();
+        $event = new TerminateEvent($this->createStub(HttpKernelInterface::class), new Request(), new Response());
+
+        (new DbIpAutoUpdateSubscriber($this->updater([$this->gzip('database')]), $cache, new RemoteGuard(), true))->onTerminate($event);
+        $this->assertFileExists($this->database);
+
+        // The same day, on a machine with a disk of its own: what the first one fetched is not there.
+        $other = $this->directory.'/other/country.mmdb';
+        $updater = new DbIpDatabaseUpdater(new MockHttpClient([$this->gzip('database')]), $other, self::URL);
+        (new DbIpAutoUpdateSubscriber($updater, $cache, new RemoteGuard(), true))->onTerminate($event);
+
+        $this->assertFileExists($other);
+    }
+
+    public function testAFileGoneSinceItWasFetchedIsFetchedAgainWithoutWaitingForTheNextDay(): void
+    {
+        $subscriber = new DbIpAutoUpdateSubscriber($this->updater([$this->gzip('first'), $this->gzip('second')], $urls), new ArrayAdapter(), new RemoteGuard(), true);
+        $event = new TerminateEvent($this->createStub(HttpKernelInterface::class), new Request(), new Response());
+
+        $subscriber->onTerminate($event);
+        // In place and young: nothing more is asked.
+        $subscriber->onTerminate($event);
+        $this->assertCount(1, $urls);
+        $this->assertSame('first', file_get_contents($this->database));
+
+        // A release starting with an empty directory, while the cache still holds what it held.
+        unlink($this->database);
+        $subscriber->onTerminate($event);
+
+        $this->assertFileExists($this->database);
+        $this->assertSame('second', file_get_contents($this->database));
+    }
+
     public function testTheExtensionBuildsItFromTheBundlesConfiguration(): void
     {
         $updater = $this->buildRemoteService(new WexampleSymfonyRemoteDbIpExtension(), DbIpDatabaseUpdater::class, ['database' => '/var/db-ip/country.mmdb', 'options' => ['retries' => 2]]);
@@ -174,6 +206,14 @@ final class DbIpDatabaseUpdaterTest extends TestCase
         return new MockResponse(str_split(gzencode($content), 7));
     }
 
+    /**
+     * Nothing a download wrote aside is left beside the database.
+     */
+    private function assertOnlyTheDatabaseIsLeft(): void
+    {
+        $this->assertSame([basename($this->database)], array_values(array_diff(scandir(dirname($this->database)), ['.', '..'])));
+    }
+
     public function testTheMonthsFileIsInflatedInPlace(): void
     {
         $content = str_repeat('database bytes ', 1000);
@@ -183,7 +223,23 @@ final class DbIpDatabaseUpdaterTest extends TestCase
         $this->assertSame((new DateTimeImmutable('first day of this month'))->format('Y-m'), $month);
         $this->assertSame([sprintf(self::URL, $month)], $urls);
         $this->assertSame($content, file_get_contents($this->database));
-        $this->assertFileDoesNotExist($this->database.'.part');
+        $this->assertOnlyTheDatabaseIsLeft();
+    }
+
+    public function testTheArchiveInflatedToDiskIsNotKeptASecondTimeByTheTransport(): void
+    {
+        $buffer = null;
+        $http = new MockHttpClient(function (string $method, string $url, array $options) use (&$buffer): MockResponse {
+            $buffer = $options['buffer'] ?? null;
+
+            return $this->gzip('database bytes');
+        });
+
+        (new DbIpDatabaseUpdater($http, $this->database, self::URL))->update();
+
+        // Left unsaid, the transport keeps what it hands out to give it again: a copy of the whole archive beside the file written.
+        $this->assertFalse($buffer);
+        $this->assertSame('database bytes', file_get_contents($this->database));
     }
 
     public function testThePreviousMonthIsTakenWhileTheNewOneIsNotOut(): void
@@ -228,7 +284,66 @@ final class DbIpDatabaseUpdaterTest extends TestCase
         }
 
         $this->assertSame('old database', file_get_contents($this->database));
-        $this->assertFileDoesNotExist($this->database.'.part');
+        $this->assertOnlyTheDatabaseIsLeft();
+    }
+
+    public function testTwoDownloadsAtOnceEachPutAWholeFileInPlace(): void
+    {
+        // The first is the shorter: written over the other's, it would leave the other's end after its own.
+        $first = str_repeat('the automatic download ', 500);
+        $second = str_repeat('the scheduled one ', 1000);
+        $other = new DbIpDatabaseUpdater(new MockHttpClient([$this->gzip($second)]), $this->database, self::URL);
+
+        // A transport that lets the other download run from its start to its end once the first has begun writing.
+        $http = new class (new MockHttpClient([$this->gzip($first)]), $other->update(...)) implements HttpClientInterface {
+            use DecoratorTrait;
+
+            public function __construct(
+                HttpClientInterface $client,
+                private ?Closure $meanwhile,
+            ) {
+                $this->client = $client;
+            }
+
+            public function stream(
+                ResponseInterface|iterable $responses,
+                ?float $timeout = null
+            ): ResponseStreamInterface {
+                return new ResponseStream((function () use ($responses, $timeout): Generator {
+                    foreach ($this->client->stream($responses, $timeout) as $response => $chunk) {
+                        yield $response => $chunk;
+
+                        if (null !== $this->meanwhile && ! $chunk->isFirst() && ! $chunk->isLast()) {
+                            [$meanwhile, $this->meanwhile] = [$this->meanwhile, null];
+                            $meanwhile();
+                        }
+                    }
+                })());
+            }
+        };
+
+        $month = (new DbIpDatabaseUpdater($http, $this->database, self::URL))->update();
+
+        $this->assertSame((new DateTimeImmutable('first day of this month'))->format('Y-m'), $month);
+        // The last to end is the one in place, and nothing of the other is mixed in it.
+        $this->assertSame($first, file_get_contents($this->database));
+        $this->assertOnlyTheDatabaseIsLeft();
+    }
+
+    public function testWhatADownloadStoppedHalfWayLeftIsRemovedByALaterOne(): void
+    {
+        mkdir(dirname($this->database), 0775, true);
+        // Its process killed two hours ago: nobody is writing it any longer.
+        file_put_contents($this->database.'.0a1b2c3d.part', 'half a database');
+        touch($this->database.'.0a1b2c3d.part', time() - 2 * 3600);
+        // Written to a moment ago: another download's, still running.
+        file_put_contents($this->database.'.4e5f6a7b.part', 'half a database');
+
+        $this->updater([$this->gzip('database')])->update();
+
+        $this->assertFileDoesNotExist($this->database.'.0a1b2c3d.part');
+        $this->assertFileExists($this->database.'.4e5f6a7b.part');
+        $this->assertSame('database', file_get_contents($this->database));
     }
 
     public function testStaleness(): void

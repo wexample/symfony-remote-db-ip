@@ -31,6 +31,13 @@ class DbIpDatabaseUpdater extends AbstractHttpRemote
     /** The first bytes of a gzip file. */
     private const string GZIP_HEAD = "\x1f\x8b";
 
+    /**
+     * Seconds after which a file a download was writing is no longer being
+     * written: a request gives up long before, after `timeout` seconds
+     * without a byte.
+     */
+    private const int ABANDONED_AFTER = 3600;
+
     public function __construct(
         HttpClientInterface $httpClient,
         private readonly string $database,
@@ -96,11 +103,15 @@ class DbIpDatabaseUpdater extends AbstractHttpRemote
     private function fetch(DateTimeImmutable $month): bool
     {
         $filesystem = new Filesystem();
-        $temporary = $this->database.'.part';
+        // A name of its own: two downloads at once — a scheduled one while the automatic one runs — each write
+        // their file, and neither puts in place what the other is still writing.
+        $temporary = $this->database.'.'.bin2hex(random_bytes(4)).'.part';
         $filesystem->mkdir(dirname($this->database));
+        $this->removeAbandoned($filesystem);
 
         try {
-            $published = $this->request('GET', $this->getUrl($month), [], function (ResponseInterface $response) use ($temporary): bool {
+            // Inflated to the file as it comes: the transport keeps no copy of the archive beside it.
+            $published = $this->request('GET', $this->getUrl($month), ['buffer' => false], function (ResponseInterface $response) use ($temporary): bool {
                 if (404 === $response->getStatusCode()) {
                     return false;
                 }
@@ -120,6 +131,25 @@ class DbIpDatabaseUpdater extends AbstractHttpRemote
         } finally {
             // What a failure left half-written; once renamed, nothing.
             $filesystem->remove($temporary);
+        }
+    }
+
+    /**
+     * What a download stopped before its end left behind — its process
+     * killed, nothing removed its file —, once too old to be one still
+     * running: each writing a file of its own, no later one overwrites it.
+     */
+    private function removeAbandoned(Filesystem $filesystem): void
+    {
+        $directory = dirname($this->database);
+        $prefix = basename($this->database).'.';
+
+        foreach (scandir($directory) ?: [] as $name) {
+            $path = $directory.'/'.$name;
+
+            if (str_starts_with($name, $prefix) && str_ends_with($name, '.part') && @filemtime($path) < time() - self::ABANDONED_AFTER) {
+                $filesystem->remove($path);
+            }
         }
     }
 
